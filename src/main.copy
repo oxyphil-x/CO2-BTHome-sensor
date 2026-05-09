@@ -1,0 +1,596 @@
+//======================== setup =========================
+#define DEVICE_NAME "CO2-sensor"  // The name of the sensor
+
+#define VBAT_PIN PIN_031 //battery voltage sensor, connect to battery via an R-divider 3:1 (for example, Bat - 1M - pin - 330k - gnd)
+#define V_BAT_CALIBRATION_FACTOR 1.0084
+
+#define MOSFET_PIN PIN_022 //power switch, connects battery to vddh, should be held high to keep power on
+
+#define CO2_MID 800 //uncomfortable co2 level
+#define CO2_HI 1200 //dangerous co2 level
+
+#define MEASUREMENT_PERIOD 20 //seconds per measurement loop, also affects history storage
+
+//a history period is the smallest time resolution on the graph (one pixel wide)
+//it is fixed to 10 minutes or 600 seconds
+//within each period there are multiple samples aggregated,
+//but each perod is represented on graph as vertical line from min to max value within that period
+//this constant defines how many samples per period are aggregated
+#define SAMPLES_PER_PERIOD 10 // 600/10=every 60 sec
+
+//this constant defines total history graph length
+#define HISTORY_PERIOD_COUNT 72 //x10 min = 720 min = 12 hours
+
+//#define DISPLAY_VOLTAGE //when uncommented , will display voltage in mV on screen
+
+#define DISPLAY_ROTATION 1
+#define DISABLE_DIAGNOSTIC_OUTPUT 1  //disables GxEPD2 Serial logging
+#define SCD4x_ENABLE_DEBUGLOG 0 //disables SCD4x Serial logging
+//========================================================
+
+#include <Arduino.h>
+#include <bluefruit.h>
+
+#include "icons.h"
+#include <Fonts/FreeSansBold9pt7b.h>
+//#include <Fonts/FreeMonoBold9pt7b.h>
+
+#include <U8g2_for_Adafruit_GFX.h>
+U8G2_FOR_ADAFRUIT_GFX u8g2;
+
+// select the display class and display driver class in the following file (new style):
+//#include "GxEPD2_display_selection_new_style.h"
+
+#include <GxEPD2_BW.h>
+#define GxEPD2_DISPLAY_CLASS GxEPD2_BW
+
+//#define GxEPD2_DRIVER_CLASS GxEPD2_213_T5D // GDEW0213T5D 104x212, UC8151D, (WFT0213CZ16)
+#define GxEPD2_DRIVER_CLASS GxEPD2_213_GDEY0213B74 // GDEY0213B74 122x250, SSD1680, (FPC-A002 20.04.08)
+
+#define MAX_DISPLAY_BUFFER_SIZE 32768ul
+#define MAX_HEIGHT(EPD) (EPD::HEIGHT <= MAX_DISPLAY_BUFFER_SIZE / (EPD::WIDTH / 8) ? EPD::HEIGHT : MAX_DISPLAY_BUFFER_SIZE / (EPD::WIDTH / 8))
+// adapt the constructor parameters to your wiring
+GxEPD2_DISPLAY_CLASS<GxEPD2_DRIVER_CLASS, MAX_HEIGHT(GxEPD2_DRIVER_CLASS)> display(GxEPD2_DRIVER_CLASS(/*CS=*/ PIN_010, /*DC=*/ PIN_029, /*RST=*/ PIN_002, /*BUSY=*/ PIN_009));
+// for handling alternative SPI pins (ESP32, RP2040) see example GxEPD2_Example.ino
+
+#include <Wire.h>
+#include <SparkFun_SCD4x_Arduino_Library.h>
+SCD4x mySensor;
+
+#include "BTHome.h"
+BTHome bthome;
+
+uint8_t packetID;
+
+float temp=0;
+uint8_t hum=0;
+uint16_t co2=0;
+float Vbat=4.200;
+uint8_t batLevel; //0-4
+int batteryPercent;
+
+byte runs = 0; //count loops to use full display update each 16th loop
+
+class clsHistory {
+  //object with ring buffer to store history
+    private:
+      byte _hi[HISTORY_PERIOD_COUNT]; //local max value of the period
+      byte _lo[HISTORY_PERIOD_COUNT]; //local min value of the period
+      byte _pos; //current position in buffer
+      byte _count; //total periods stored (only effective after reboot before buffer gets filled completely)
+      byte _subc; //samples count in current period
+      byte _min; //total minimum value across all buffer (to get graph Y lower bound)
+      byte _max; //total minimum value across all buffer (to get graph Y upper bound)
+
+      void recalcMinMax() {
+        if(_count==0) return;
+        _min=255;
+        _max=0;
+        int idx = _pos;
+        for(byte num=0;num<_count;num++) {
+          _min=min(_min,_lo[idx]);
+          _max=max(_max,_hi[idx]);
+          idx--;
+          if (idx < 0) {
+            idx += HISTORY_PERIOD_COUNT;
+          }
+        }
+      }
+
+    public:
+      clsHistory() {
+        clear();
+      }
+      
+      void clear() {
+        _pos=HISTORY_PERIOD_COUNT-1;
+        _count=0;
+        _subc=0;
+        _min=0;
+        _max=1;
+      }
+
+      void add(uint16_t v) { //add real value 400-2000, store as byte 0-255
+        byte b;
+
+        if(_subc==0) { //new period start
+          if (_count<HISTORY_PERIOD_COUNT) {
+            _count++;
+          }
+          _pos++;
+          if(_pos==HISTORY_PERIOD_COUNT) {
+            _pos=0;
+          }
+          _hi[_pos]=0;
+          _lo[_pos]=255;
+        }
+
+        b=map(constrain(v,400,2000),400,2000,0,255); //we can actually store bytes corresponding to real range 400-2000
+        _lo[_pos]=min(b,_lo[_pos]);
+        _hi[_pos]=max(b,_hi[_pos]);
+
+        recalcMinMax();
+        _subc++;
+        if(_subc==SAMPLES_PER_PERIOD) {
+          _subc=0;
+        }
+      }
+
+      uint16_t readHi(byte num) { //return real value from byte
+        if (num > (_count-1))  {
+          return 2000;
+        } else {
+          int idx = _pos - num;
+          if (idx < 0) {
+            idx += HISTORY_PERIOD_COUNT;
+          }
+          return (map(_hi[idx],0,255,400,2000));
+        }
+      }
+
+      uint16_t readLo(byte num) { //return real value from byte
+        if (num > (_count-1))  {
+          return 400;
+        } else {
+          int idx = _pos - num;
+          if (idx < 0) {
+            idx += HISTORY_PERIOD_COUNT;
+          }
+          return (map(_lo[idx],0,255,400,2000));
+        }
+      }
+
+      uint16_t getMin() { //return real value from byte
+        return (map(_min,0,255,400,2000));
+      }
+
+      uint16_t getMax() { //return real value from byte
+        return (map(_max,0,255,400,2000));
+      }
+
+      uint16_t count() {
+        return _count;
+      }
+};
+
+clsHistory history;
+
+void setFont(const uint8_t *font) {
+  u8g2.setFont(font);
+  u8g2.setFontMode(1);                 
+  u8g2.setForegroundColor(GxEPD_BLACK);
+}
+
+void busyCallback(const void* p)
+{
+  delay(100); //sleep while display is busy
+}
+
+void displayPrepare(){
+  display.init(0,false,10,false); // init without forcing first full update
+  display.epd2.setBusyCallback(busyCallback);  
+  display.setRotation(DISPLAY_ROTATION);
+  //display.setPartialWindow(0,0,250,122);
+  display.setFullWindow();
+  display.fillScreen(GxEPD_WHITE);    
+}
+
+void displayDisable(){ //let display sleep and shutdown SPI
+  display.hibernate();
+  display.end();
+  pinMode(PIN_SPI_MISO,INPUT);
+  pinMode(PIN_SPI_SCK,INPUT);
+  pinMode(PIN_SPI_MOSI,INPUT);
+}
+
+void executeMeasurementCycle(){
+  Wire.begin();
+  mySensor.startLowPowerPeriodicMeasurement();
+  delay(4500);
+  while (!mySensor.readMeasurement()) {
+    delay(250);
+  }
+  mySensor.stopPeriodicMeasurement(0);
+ 
+  co2 = constrain(mySensor.getCO2(),400,2000);
+  history.add(co2);
+  temp = mySensor.getTemperature();
+  hum = mySensor.getHumidity();
+  
+  Wire.end();
+  pinMode(PIN_WIRE_SCL,INPUT);
+  pinMode(PIN_WIRE_SDA,INPUT);
+
+}
+
+void co2Calibrate() {
+  byte c=20;  //steps x30 sec
+  char buff [5];
+  
+  //mySensor.performFactoryReset(1500); 
+  Wire.begin();
+  mySensor.startLowPowerPeriodicMeasurement();
+  displayPrepare();
+  display.display(false); //perform first full update/ next updates will be partial
+
+  while(1) {
+    displayPrepare();
+    setFont(u8g2_font_victoriamedium8_8u);
+    if (c==0) {
+      mySensor.stopPeriodicMeasurement(0);
+      delay(2000);
+      float rslt;
+      u8g2.setCursor(30,50);       
+      if (mySensor.performForcedRecalibration(420,&rslt)) {
+        mySensor.persistSettings(2000);
+        u8g2.print("DONE ");
+      } else  {
+        u8g2.print("ERROR ");
+      } 
+      u8g2.print(rslt,2);
+      display.display(true);
+      break;
+    } else {
+      u8g2.setCursor(10,50);       
+      u8g2.print("CALIBRATION IN ");
+      itoa(c*30,buff,DEC);
+      u8g2.print(buff);
+      u8g2.print(" S ...");
+      display.display(true);
+    }
+    displayDisable();
+    delay(20000);
+    c--;
+  }
+  delay(30000);
+}
+
+float readBatteryVoltage() {
+  // The volatile keyword is a type qualifier in C/C++ that tells the compiler a variable's value might change in ways that the compiler cannot detect from the code alone. 
+  // Essentially, it says: "Don't optimize access to this variable because its value might change unexpectedly."
+  volatile int16_t raw_value = 0;
+  // Configure SAADC
+  NRF_SAADC->ENABLE = 1;
+  NRF_SAADC->RESOLUTION = SAADC_RESOLUTION_VAL_12bit;
+  
+  NRF_SAADC->CH[0].CONFIG = 
+    (SAADC_CH_CONFIG_GAIN_Gain1_4 << SAADC_CH_CONFIG_GAIN_Pos) |
+    (SAADC_CH_CONFIG_MODE_SE << SAADC_CH_CONFIG_MODE_Pos) |
+    (SAADC_CH_CONFIG_REFSEL_Internal << SAADC_CH_CONFIG_REFSEL_Pos);
+  
+  NRF_SAADC->CH[0].PSELP = SAADC_CH_PSELP_PSELP_VDDHDIV5;
+  NRF_SAADC->CH[0].PSELN = SAADC_CH_PSELN_PSELN_NC;
+  
+  // Sample
+  NRF_SAADC->RESULT.PTR = (uint32_t)&raw_value; //(uint16_t)&raw_value;
+  NRF_SAADC->RESULT.MAXCNT = 1;
+  NRF_SAADC->TASKS_START = 1;
+  while (!NRF_SAADC->EVENTS_STARTED);
+  NRF_SAADC->EVENTS_STARTED = 0;
+  NRF_SAADC->TASKS_SAMPLE = 1;
+  while (!NRF_SAADC->EVENTS_END);
+  NRF_SAADC->EVENTS_END = 0;
+  NRF_SAADC->TASKS_STOP = 1;
+  while (!NRF_SAADC->EVENTS_STOPPED);
+  NRF_SAADC->EVENTS_STOPPED = 0;
+  NRF_SAADC->ENABLE = 0;
+
+  // Force explicit double-precision calculations
+  double raw_double = (double)raw_value;
+  double step1 = raw_double * 2.4;
+  double step2 = step1 / 4095.0;
+  double vddh = 5.0 * step2;
+
+  return (float)vddh;
+}
+
+void helloWorld()
+{
+  const char HelloWorld[] = "Hello World!";
+  display.setRotation(1);
+  display.setFont(&FreeSansBold9pt7b);
+  display.setTextColor(GxEPD_BLACK);
+  int16_t tbx, tby; uint16_t tbw, tbh;
+  display.getTextBounds(HelloWorld, 0, 0, &tbx, &tby, &tbw, &tbh);
+  // center the bounding box by transposition of the origin:
+  uint16_t x = ((display.width() - tbw) / 2) - tbx;
+  uint16_t y = ((display.height() - tbh) / 2) - tby;
+  display.setPartialWindow(5,5,204,94);
+  display.fillScreen(GxEPD_WHITE);
+  display.setCursor(x, y);
+  display.println(HelloWorld);
+  display.print("            ");
+  display.println(millis(),DEC);
+  display.print("            ");
+  display.println(readBatteryVoltage(),3);
+  //display.print("            ");
+  //display.println(mySensor.getTemperature(),1);
+  display.display(true);
+  display.hibernate();
+}
+
+void drawFace(uint16_t centerX, uint16_t centerY) {
+//draw face or empty battery, with center at (centerX,centerY)
+dis
+display.fillCircle(centerX, centerY, 48,GxEPD_BLACK);
+  if (batLevel == 0) { //draw empty battery inside black circle
+    display.fillRect(centerX-30,centerY-15,60,30,GxEPD_WHITE);
+    display.fillRect(centerX-35,centerY-5,5,10,GxEPD_WHITE);
+    display.fillRect(centerX-27,centerY-12,54,24,GxEPD_BLACK);
+    display.drawLine(centerX+10,centerY-20,centerX-10,centerY+20,GxEPD_WHITE);
+    display.drawLine(centerX+10+1,centerY-20,centerX-10+1,centerY+20,GxEPD_WHITE);
+    display.drawLine(centerX+10-1,centerY-20,centerX-10-1,centerY+20,GxEPD_WHITE);
+  } else if (co2 > CO2_HI)  {
+    display.fillCircle(centerX-15, centerY-14, 6, GxEPD_WHITE);
+    display.fillCircle(centerX+15, centerY-14, 6, GxEPD_WHITE);
+    display.drawBitmap(centerX-26, centerY+9,bmp_smile_down,53,17,GxEPD_WHITE);
+  } else if (co2 > CO2_MID) {
+    display.fillCircle(centerX, centerY, 42,GxEPD_WHITE);
+    display.fillCircle(centerX-15, centerY-14, 6, GxEPD_BLACK);
+    display.fillCircle(centerX+15, centerY-14, 6, GxEPD_BLACK);
+    for (int i = 40; i>0; i-=3){
+      display.drawCircle(centerX, centerY, i,GxEPD_BLACK);
+    }
+    display.fillRoundRect(centerX-20,centerY+12,41,6,2,GxEPD_BLACK);
+  } else {
+    display.fillCircle(centerX, centerY, 42,GxEPD_WHITE);
+    display.fillCircle(centerX-15, centerY-14, 6, GxEPD_BLACK);
+    display.fillCircle(centerX+15, centerY-14, 6, GxEPD_BLACK);
+    display.drawBitmap(centerX-26, centerY+9,bmp_smile_up,53,17,GxEPD_BLACK);
+  }
+}
+
+void drawGraph(uint16_t leftX, uint16_t bottomY, uint16_t height) {
+//draw history graph with left bottom corner at (leftX, bottomY)
+  char buff [5];
+    setFont(u8g2_font_6x12_tn);
+    display.drawFastVLine(leftX,bottomY-2-height-2,height+2+1,GxEPD_BLACK);
+    display.drawFastHLine(leftX,bottomY-2,HISTORY_PERIOD_COUNT+1,GxEPD_BLACK);
+    for (byte hour=0;hour<13;hour++) { //draw hour ticks
+      display.drawFastVLine(leftX+hour*6,bottomY-1,2,GxEPD_BLACK);
+    }
+
+    uint16_t maxVal = history.getMax();
+    uint16_t minVal = history.getMin();
+    uint16_t localMin;
+    uint16_t localMax;
+    int i;
+    for (i=0;i<history.count();i++) {
+      localMin=history.readLo(i);
+      localMax=history.readHi(i);
+      display.drawFastVLine(HISTORY_PERIOD_COUNT-i,bottomY-4-map(localMax,minVal,maxVal,0,height),max(map(localMax-localMin,0,maxVal-minVal,0,height),1),GxEPD_BLACK);
+    }
+
+    u8g2.setCursor(leftX+HISTORY_PERIOD_COUNT+5,bottomY-height+3);          
+    itoa(maxVal,buff,DEC);
+    u8g2.print(buff);
+    u8g2.setCursor(leftX+HISTORY_PERIOD_COUNT+5,bottomY);          
+    itoa(minVal,buff,DEC);
+    u8g2.print(buff);
+#if defined(DISPLAY_VOLTAGE) 
+    u8g2.setCursor(137,72);          
+    itoa(Vbat*1000,buff,DEC);
+    u8g2.println(buff);
+    // float vddh=4.745; //readBatteryVoltage();
+    // itoa(vddh*1000,buff,DEC);
+    // u8g2.print(buff);
+#endif
+
+}
+
+void drawBattery(int16_t BleftX, int16_t BtopY) { 
+//draw battery symbol with top left corner at (BleftX,BtopY)
+  
+  display.drawRect(BleftX+1,BtopY,23,9,GxEPD_BLACK);
+  display.drawFastVLine(BleftX,BtopY+2,5,GxEPD_BLACK);
+
+  for (byte i=0;i<batLevel;i++) {
+    display.fillRect(BleftX + 3 + 5*(3-i), BtopY + 2, 4, 5, GxEPD_BLACK);
+  }
+  if (batLevel==0) { //strike through when empty
+    display.drawLine(BleftX + 13 + 3, BtopY - 3, BleftX + 13 -4 , BtopY + 8 + 3, GxEPD_BLACK );
+  }
+}
+
+void drawCO2(uint16_t dotX, uint16_t coBase) {
+//draw "CO2 ppm" label starting from dotX with baseline as dotY
+    char buff [5];
+    itoa(co2,buff,DEC);
+    setFont(u8g2_font_logisoso32_tn);
+    uint16_t tbw = u8g2.getUTF8Width(buff);
+    u8g2.setCursor(dotX-tbw-2,coBase);       
+    u8g2.print(buff);
+    display.drawBitmap(dotX+3,31,bmp_co2_icon,21,20,GxEPD_BLACK);
+}
+
+void drawHum(uint16_t dotX, uint16_t dotY) {
+//draw humidity value and label with decimal point at (dotX,dotY) 
+  char buff [5];
+    itoa(hum,buff,DEC);
+    setFont(u8g2_font_logisoso24_tn);
+    uint16_t tbw = u8g2.getUTF8Width(buff);
+    u8g2.setCursor(dotX-tbw,dotY);       
+    u8g2.print(buff);
+    display.drawBitmap(dotX+2,dotY-24,bmp_perc_icon,6,10,GxEPD_BLACK);
+    display.drawBitmap(dotX+2,dotY-10,bmp_water_icon,6,10,GxEPD_BLACK);
+}
+
+void drawTempAtDot(uint16_t dotX, uint16_t dotY) {
+//draw temperature value and label with decimal point at (dotX,dotY) 
+    char buff [5];
+    itoa(temp,buff,DEC); //print the integer part first
+    setFont(u8g2_font_logisoso24_tn);
+    uint16_t tbw = u8g2.getUTF8Width(buff);
+    u8g2.setCursor(dotX-tbw+2,dotY);       
+    u8g2.print(buff);
+    u8g2.setCursor(dotX,dotY);             
+    u8g2.print(".");
+    u8g2.setCursor(dotX+6,dotY);           
+    itoa(int(temp * 10) % 10,buff,DEC); //then print the fractional part
+    u8g2.print(buff);
+    display.drawBitmap(dotX+22,dotY-24,bmp_c_icon,12,10,GxEPD_BLACK); 
+    display.drawBitmap(dotX+23,dotY-10,bmp_t_icon,6,10,GxEPD_BLACK);
+
+}
+
+void updateDisplay() {
+    displayPrepare();
+    if (runs % 2) { //draw little alternating marker on each update 
+      display.drawRect(5,5,4,4,GxEPD_BLACK);
+    } else {
+      display.fillRect(5,5,4,4,GxEPD_BLACK);
+    }
+      drawTempAtDot(135,27);
+      drawHum(200,27);
+      drawCO2(184,63);
+      drawBattery(186,54);
+      drawGraph(110,100,28);
+      drawFace(52,52);
+  if (runs % 16) {
+      display.display(true); //partial update
+    } else {
+      display.display(false); //full update
+  }
+  displayDisable();
+  runs++;
+}
+
+void doAdvertising() {
+  
+  //packetID++;                                           //uncomment for
+  //bthome.addMeasurement(ID_PACKET, packetID);//3        //debugging
+  bthome.addMeasurement(ID_TEMPERATURE_PRECISE, temp);//3
+  bthome.addMeasurement(ID_HUMIDITY, hum);//2
+  bthome.addMeasurement(ID_CO2, co2);//3
+  bthome.addMeasurement(ID_VOLTAGE,Vbat);//3
+  bthome.addMeasurement(ID_BATTERY,(uint8_t)batteryPercent);//2
+  bthome.addMeasurement_state(STATE_BATTERY_LOW,(batLevel==0 ? 1 : 0));//2
+  bthome.sendPacket(500);
+
+}
+
+float readVbat() {
+  static double prevRslt=5.0;
+  analogReference(AR_INTERNAL_1_2);
+  analogReadResolution(12);
+  analogOversampling(64);
+  double adcRslt = analogRead(VBAT_PIN);
+  double newRslt = adcRslt * 1.2 /*reference 0.6V*2*/ * 4.0 /*resistor divider ratio*/ * V_BAT_CALIBRATION_FACTOR /*calibration factor*/ / 4096.0 /*12bit resolution*/;
+  if (newRslt - prevRslt > 0.01) {//seems to be charging
+    prevRslt=newRslt;
+  } else {
+    prevRslt=min(prevRslt,newRslt);
+  }
+  return prevRslt;
+}
+
+void powerOff() {
+  displayPrepare();
+  display.display(false);
+  digitalWrite(MOSFET_PIN,LOW); //cutoff power
+  delay(1000);
+}
+
+void setup()
+{
+  pinMode(PIN_013,OUTPUT);
+  digitalWrite(PIN_013,HIGH); //enable external 3.3 ldo regulator for powering sensors
+
+  display.init();
+  u8g2.begin(display);
+
+  Wire.begin();
+  mySensor.begin(false,false,false);
+  
+  bthome.begin(DEVICE_NAME, false, "", false);
+
+  pinMode(VBAT_PIN, INPUT);
+  pinMode(MOSFET_PIN,OUTPUT);
+  digitalWrite(MOSFET_PIN,HIGH); //VDDH MOSFET switch, must be kept high to power the board and MCU
+
+  pinMode(PIN_100,INPUT_PULLUP);
+  if (!digitalRead(PIN_100)) {
+    co2Calibrate();
+  }
+
+  //full update display to indicate powering on
+  batLevel=4; //never show low battery at power-on
+  updateDisplay();
+
+}
+
+void loop() {
+  static uint32_t lastMillis=0;
+
+//  Vbat = readBatteryVoltage();
+  Vbat = readVbat();
+
+//y = 108.0124 + (1.589446 - 108.0124)/(1 + (x/3.774159)^46.2657)^0.5964561
+//y = 103.6111 + (1.15882 - 103.6111)/(1 + (x/3.833031)^40.2958)
+  batteryPercent = 103.0 + (1.15882 - 103.6111)/( 1.0 + pow((double)Vbat/3.833031,40.2958) );
+  //batteryPercent = 89;
+  batteryPercent = constrain(batteryPercent,0,100);
+  if (batteryPercent > 75) {
+    batLevel = 4;
+  } else if (batteryPercent > 50) {
+    batLevel = 3;
+  } else if (batteryPercent > 25) {
+    batLevel = 2;
+  } else if (batteryPercent > 5) {
+    batLevel = 1;
+  } else {
+    batLevel = 0;
+  }
+
+  executeMeasurementCycle();
+
+  doAdvertising();
+  
+  //if (batteryPercent==0) {
+  //  powerOff();
+  //}
+  
+  updateDisplay();
+
+  delay(MEASUREMENT_PERIOD*1000 - 10000);
+
+  while ((millis()-lastMillis) < MEASUREMENT_PERIOD*1000) {
+    delay(1000);
+  }
+  lastMillis += MEASUREMENT_PERIOD*1000;
+  
+  //helloWorld();
+//  digitalToggle(LED_BUILTIN);
+  //delay(5000);
+  // display.end();
+  // pinMode(PIN_SPI_MISO,INPUT);
+  // pinMode(PIN_SPI_SCK,INPUT);
+  // pinMode(PIN_SPI_MOSI,INPUT);
+  // digitalWrite(PIN_013,LOW);
+  // delay(5000);
+  // digitalWrite(PIN_013,HIGH);
+  //delay(20000);
+  // display.init(0,false,10,false); // init without forcing first full update
+  // display.epd2.setBusyCallback(busyCallback);  //display.init(115200, true, 2, false); // USE THIS for Waveshare boards with "clever" reset circuit, 2ms reset pulse
+//  NRF_POWER->SYSTEMOFF=1;
+}
