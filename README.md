@@ -17,3 +17,4 @@ Thanks:
 - [BTHOME](https://bthome.io/) simple Bluetooth sensor protocol with Home Assistant support
 - [BTHOME client example](https://github.com/Chreece/BTHomeV2-ESP32-example) by Chreece
 - [NRF52840 board definition for PlatformiIO](https://github.com/ICantMakeThings/Nicenano-NRF52-Supermini-PlatformIO-Support) by ICantMakeThings
+- [GxEPD2](https://github.com/ZinggJM/GxEPD2) excellent Arduino library for E-Ink displays
